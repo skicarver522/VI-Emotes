@@ -24,8 +24,9 @@
 -- plugin (or if it cannot pose a ped) each emote falls back to a GTA dance.
 
 local RDR = require("vi_emotes_rdr")
+local has_icons, ICON_ATLAS = pcall(require, "vi_emotes_icons")
 local has_list, OLD_LIST = pcall(require, "vi_emotes_list")
-local has_fn, FN_LIST = pcall(require, "vi_emotes_fortnite")
+local has_fn, FN_LIST = false, nil
 
 local has_bridge, MenuBridge = pcall(require, "menu_bridge")
 if not has_bridge then
@@ -199,6 +200,7 @@ for i, e in ipairs(RDR) do
         loop_s = tonumber(e.loop_s) or 0,
         walk = e.move == true,
         walk_speed = tonumber(e.move_speed) or 0,
+        move_pose = e.move_pose or (id .. "_move"),
         forward_only = e.forward_only ~= false,
         intro_wav = if e.intro_wav then RDR_DIR .. id .. "/intro.wav" else nil,
         loop_wav = if e.loop_wav then RDR_DIR .. id .. "/loop.wav" else nil,
@@ -294,6 +296,7 @@ local walking = false       -- walking emote: the walking version plays
 
 type GuestState = {
     posed: boolean,
+    clip: string?,
     retry_pose: boolean?,
     retry_at: number?,
     frozen: boolean?,
@@ -726,11 +729,13 @@ local function music_start(emote, x: number, y: number, z: number)
         music.last_vol = vol
         music.path = emote.intro_wav or emote.loop_wav
         ui.music_on = true
+        local imported = string.sub(emote.id or "", 1, 3) == "fn_"
         pcall(vise.events.emit, "vi_emotes:pose", {
             cmd = "music_play",
             intro = emote.intro_wav or "",
             loop = emote.loop_wav or "",
             loop_flag = if emote.loop then "1" else "0",
+            gapless = if imported then "1" else "0",
             vol = string.format("%.3f", vol),
         })
         vise.log(TAG .. "music: " .. tostring(music.path))
@@ -832,7 +837,7 @@ type PropDef = {
     max_guests: number?,
 }
 
-local PROP_DEFS: { [string]: PropDef } = {
+local PROP_DEFS: { [string]: PropDef | { PropDef } } = {
     officechariot = {
         models = {
             "prop_am_chair_office_01a",
@@ -857,7 +862,13 @@ local PROP_DEFS: { [string]: PropDef } = {
     },
 }
 
+-- Imported Office Chariot already exists in the expanded catalog. Reuse the
+-- upstream chair definition instead of adding another copy of the dance.
+PROP_DEFS["fn_office_chariot_32e8126a"] = PROP_DEFS.officechariot
+
 type PedPropState = {
+    ped: string,
+    slot: number,
     emote_id: string,
     def: PropDef,
     is_player: boolean,
@@ -868,6 +879,7 @@ type PedPropState = {
     obj: string?,
     spawn_at: { number }?,
     spawn_t: number,
+    spawn_before: { [string]: boolean }?,
     tries: number,
     bone_idx: number,
     l_thigh_bone: number,
@@ -883,7 +895,7 @@ local prop_sweep_t = 0.0
 local ped_props: { [string]: PedPropState } = {}
 local prop_held: { [string]: string } = {}
 local prop_dying: { [string]: boolean } = {}
-local prop_orphans: { { at: { number }, model: string, t: number } } = {}
+local prop_orphans: { { at: { number }, model: string, t: number, before: { [string]: boolean }? } } = {}
 local prop_leftover: { { h: string, tries: number } } = {}
 local prop_oz_cache: { [string]: number } = {}
 
@@ -977,11 +989,11 @@ local function prop_delete_obj(h: string)
     end
 end
 
-local function prop_find_at(at: { number }, radius: number, model_hash: string): string?
+local function prop_find_at(at: { number }, radius: number, model_hash: string, excluded: { [string]: boolean }?): string?
     for _, mission in ipairs({ true, false }) do
         local ok, h = call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,u64,b->h",
             at[1], at[2], at[3], radius, model_hash, 0, mission)
-        if ok and type(h) == "string" and vise.native.handle_valid(h) and exists(h) and prop_held[h] == nil and not prop_dying[h] then
+        if ok and type(h) == "string" and vise.native.handle_valid(h) and exists(h) and prop_held[h] == nil and not prop_dying[h] and not (excluded and excluded[h]) then
             local got, is_m = call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
             if got and type(is_m) == "string" and string.upper(is_m) == string.upper(model_hash) then
                 return h
@@ -1012,12 +1024,17 @@ local function prop_request_spawn(ped: string, st: PedPropState): boolean
     if not px then
         return false
     end
-    local sx, sy, sz = px :: number, py :: number, (pz :: number) + 0.25
+    local sx, sy, sz = (px :: number) + (st.slot - 1) * 0.1, py :: number, (pz :: number) + 0.25
+    -- Never adopt or later delete an ambient object that preceded our request.
+    local before = {}
+    local existing = prop_find_at({sx, sy, sz}, 0.45, st.model_hash :: string)
+    if existing then before[existing] = true end
     local ok, queued = call("VISE::_CREATE_OBJECT", "u64,v3,b->i32", st.model_hash :: string, sx, sy, sz, false)
     if not ok or queued == 0 then
         return false
     end
     st.spawn_at = { sx, sy, sz }
+    st.spawn_before = before
     st.spawn_t = prop_clock
     st.tries += 1
     st.stage = "spawning"
@@ -1053,22 +1070,25 @@ local function prop_attach_now(ped: string, st: PedPropState, dx: number, dy: nu
 end
 
 local function prop_stop(ped: string)
-    local st = ped_props[ped]
-    if not st then
-        return
+    local keys = {}
+    for key, st in pairs(ped_props) do
+        if st.ped == ped then table.insert(keys, key) end
     end
-    ped_props[ped] = nil
-    if st.obj then
-        prop_delete_obj(st.obj)
-    elseif st.stage == "spawning" and st.spawn_at and st.model_hash then
-        table.insert(prop_orphans, { at = st.spawn_at, model = st.model_hash, t = prop_clock })
+    for _, key in ipairs(keys) do
+        local st = ped_props[key]
+        ped_props[key] = nil
+        if st.obj then
+            prop_delete_obj(st.obj)
+        elseif st.stage == "spawning" and st.spawn_at and st.model_hash then
+            table.insert(prop_orphans, { at = st.spawn_at, model = st.model_hash, t = prop_clock, before = st.spawn_before })
+        end
     end
 end
 
 local function prop_stop_all()
     local keys = {}
-    for ped in pairs(ped_props) do
-        table.insert(keys, ped)
+    for _, st in pairs(ped_props) do
+        table.insert(keys, st.ped)
     end
     for _, ped in ipairs(keys) do
         prop_stop(ped)
@@ -1077,27 +1097,26 @@ end
 
 local function prop_guest_count(): number
     local n = 0
+    local counted = {}
     for _, st in pairs(ped_props) do
-        if not st.is_player then
+        if not st.is_player and not counted[st.ped] then
             n += 1
+            counted[st.ped] = true
         end
     end
     return n
 end
 
-local function prop_start(ped: string, emote, is_player: boolean)
-    local def = if emote and type(emote.id) == "string" then PROP_DEFS[emote.id] else nil
-    if not def then
-        prop_stop(ped)
-        return
-    end
-    local existing = ped_props[ped]
+local function prop_start_slot(ped: string, emote, is_player: boolean, def: PropDef, slot: number)
+    local key = ped .. ":" .. tostring(slot)
+    local existing = ped_props[key]
     if existing and existing.emote_id == emote.id then
         existing.last_yaw = -99999.0
         return
     end
-    prop_stop(ped)
-    if not is_player and prop_guest_count() >= (def.max_guests or 12) then
+    local has_guest = false
+    for _, other in pairs(ped_props) do if other.ped == ped then has_guest = true; break end end
+    if not is_player and not has_guest and prop_guest_count() >= (def.max_guests or 12) then
         return
     end
     local mi, mname, mhash = prop_pick_model(def, 1)
@@ -1110,9 +1129,14 @@ local function prop_start(ped: string, emote, is_player: boolean)
         local okb, b = call("PED::GET_PED_BONE_INDEX", "h,u32->i32", ped, vise.joaat(def.bone))
         if okb and type(b) == "number" and b >= 0 then
             bone_idx = b
+        else
+            vise.log(TAG .. "prop: required bone unavailable: " .. def.bone)
+            return
         end
     end
     local st: PedPropState = {
+        ped = ped,
+        slot = slot,
         emote_id = emote.id,
         def = def,
         is_player = is_player,
@@ -1135,20 +1159,33 @@ local function prop_start(ped: string, emote, is_player: boolean)
     if def.track_hips then
         prop_resolve_hip_bones(ped, st)
     end
-    ped_props[ped] = st
+    ped_props[key] = st
     prop_request_spawn(ped, st)
+end
+
+local function prop_start(ped: string, emote, is_player: boolean)
+    local configured: any = if emote and type(emote.id) == "string" then PROP_DEFS[emote.id] else nil
+    if not configured then prop_stop(ped); return end
+    for _, st in pairs(ped_props) do
+        if st.ped == ped and st.emote_id ~= emote.id then prop_stop(ped); break end
+    end
+    local definitions = if configured.models then { configured } else configured
+    for slot, def in ipairs(definitions) do
+        prop_start_slot(ped, emote, is_player, def, slot)
+    end
 end
 
 local function prop_tick(step: number)
     prop_clock += step
     local paused = is_game_paused()
     local dead_peds = {}
-    for ped, st in pairs(ped_props) do
+    for _, st in pairs(ped_props) do
+        local ped = st.ped
         if not exists(ped) then
             table.insert(dead_peds, ped)
         elseif st.stage == "spawning" then
             if st.spawn_at and st.model_hash then
-                local found = prop_find_at(st.spawn_at, 0.45, st.model_hash)
+                local found = prop_find_at(st.spawn_at, 0.45, st.model_hash, st.spawn_before)
                 if found then
                     st.obj = found
                     prop_held[found] = ped
@@ -1182,7 +1219,7 @@ local function prop_tick(step: number)
                     local dx, dy, rel_yaw = prop_live_pose(ped, st)
                     prop_attach_now(ped, st, dx, dy, st.def.rz + rel_yaw)
                 elseif prop_clock - st.spawn_t > 3.5 then
-                    table.insert(prop_orphans, { at = st.spawn_at, model = st.model_hash, t = prop_clock })
+                    table.insert(prop_orphans, { at = st.spawn_at, model = st.model_hash, t = prop_clock, before = st.spawn_before })
                     st.spawn_at = nil
                     if st.tries < 2 then
                         prop_request_spawn(ped, st)
@@ -1235,7 +1272,7 @@ local function prop_tick(step: number)
             if prop_clock - e.t > 30.0 then
                 table.remove(prop_orphans, i)
             else
-                local late = prop_find_at(e.at, 0.45, e.model)
+                local late = prop_find_at(e.at, 0.45, e.model, e.before)
                 if late then
                     prop_delete_obj(late)
                     table.remove(prop_orphans, i)
@@ -1266,10 +1303,10 @@ local function lock_guest_state(h: string, on: boolean, posed: boolean?)
     call("PED::SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT", "h,b->", h, not on)
     if on then
         call("PED::SET_PED_ALERTNESS", "h,i32->", h, 0)
-        if posed ~= false then
-            call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, false)
-            call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, false)
-        end
+        call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, posed == false)
+        -- Native poses overwrite an animation frame; disabling the base graph can
+        -- prevent that frame from being generated for idle/low-LOD NPCs.
+        call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, true)
     else
         call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, true)
         call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, true)
@@ -1453,7 +1490,8 @@ local function enforce_guest_lock(h: string, g: GuestState)
     level_upright(h)
     call("ENTITY::SET_ENTITY_VELOCITY", "h,v3->", h, 0.0, 0.0, 0.0)
     if g.frozen then
-        call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, true)
+        call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, false)
+        g.frozen = false
     end
     if g.posed then
         call("TASK::TASK_STAND_STILL", "h,i32->", h, -1)
@@ -1467,7 +1505,7 @@ end
 -- without ever blocking music, player input, or recruitment):
 -- * Always checks the closest nearby guests (<= 45m) + a rolling slice of 45 guests per tick.
 -- * Immediately unfreezes & releases any guest hit by a vehicle, hurt, ragdolled, or killed.
--- * Freezes detached/settling guests once grounded, retries fallback poses, and blocks AI overrides.
+-- * Keeps the base graph active, retries visible fallback poses, and blocks AI overrides.
 local watch_cursor = 1
 
 local function maintain_one_guest(h: string, g: GuestState, px: number?, py: number?, pz: number?, r2: number, drop_r2: number): boolean
@@ -1494,13 +1532,22 @@ local function maintain_one_guest(h: string, g: GuestState, px: number?, py: num
         end
         return false
     end
-    if not g.frozen and sync_clock >= (g.freeze_at or 0) then
-        if not flag("ENTITY::IS_ENTITY_IN_AIR", h) or sync_clock >= (g.freeze_at or 0) + 1.2 then
-            level_upright(h)
-            call("ENTITY::SET_ENTITY_VELOCITY", "h,v3->", h, 0.0, 0.0, 0.0)
-            call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, true)
-            g.frozen = true
+    if g.frozen then
+        call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, false)
+        g.frozen = false
+    end
+    if sync_emote and g.clip ~= (sync_emote.pose or sync_emote.id) then
+        if not pose_usable(sync_emote) then pose_stop(h) end
+        clear_tasks(h, true)
+        g.clip = sync_emote.pose or sync_emote.id
+        local ok, posed = start_on_guest(h, sync_emote)
+        if not ok then
+            release_guest(h)
+            guests[h] = nil
+            return false
         end
+        g.posed = posed
+        lock_guest_state(h, true, posed)
     end
     if d2 <= 65 * 65 then
         if guest_broke_state(h, g) then
@@ -1509,10 +1556,12 @@ local function maintain_one_guest(h: string, g: GuestState, px: number?, py: num
             set_ik_enabled(h, false)
         end
     end
-    if not g.posed and g.retry_pose and sync_clock >= (g.retry_at or 0) and d2 <= r2 and pose_usable(sync_emote) then
+    if not g.posed and g.retry_pose and sync_clock >= (g.retry_at or 0) and d2 <= r2
+        and (d2 <= 65 * 65 or flag("ENTITY::IS_ENTITY_ON_SCREEN", h)) and pose_usable(sync_emote) then
         g.retry_at = sync_clock + RESCAN_INTERVAL
         clear_tasks(h, true)
         level_upright(h)
+        g.clip = sync_emote.pose or sync_emote.id
         local ok, posed = start_on_guest(h, sync_emote)
         if ok then
             g.posed = posed
@@ -1683,20 +1732,20 @@ local function recruit(ped: string)
         end
         call("TASK::CLEAR_PED_SECONDARY_TASK", "h->", h)
         clear_tasks(h, true)
-        local was_tilted = level_upright(h)
+        level_upright(h)
         call("ENTITY::SET_ENTITY_VELOCITY", "h,v3->", h, 0.0, 0.0, 0.0)
         local ok, posed = start_on_guest(h, sync_emote)
         if ok then
-            local freeze_now = not was_attached_obj and not in_scen and not was_tilted and not flag("ENTITY::IS_ENTITY_IN_AIR", h)
-            if freeze_now then
-                call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, true)
-            end
+            -- TASK_STAND_STILL / in-place scenarios hold position without the
+            -- hard-freeze flag that can suppress the NPC's animation jobs.
+            call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, false)
             guests[h] = {
                 posed = posed,
+                clip = sync_emote.pose or sync_emote.id,
                 retry_pose = false,
                 retry_at = 0,
-                frozen = freeze_now,
-                freeze_at = if freeze_now then 0 else sync_clock + 0.45,
+                frozen = false,
+                freeze_at = 0,
                 hp = health(h),
                 d2 = cand.d2,
             }
@@ -1728,24 +1777,30 @@ local function switch_guests(emote)
         if guests[h] and exists(h) then
             local g = guests[h]
             local was_frozen = if g then g.frozen == true else false
-            local freeze_at = if g then (g.freeze_at or 0) else 0
             local hp = if g then g.hp else health(h)
             local d2 = if g then g.d2 else 0
             if g and g.posed and not pose_usable(emote) then
                 pose_stop(h)
             end
             clear_tasks(h, true)
-            local _, posed = start_on_guest(h, emote)
-            lock_guest_state(h, true, posed)
-            guests[h] = {
-                posed = posed,
-                retry_pose = false,
-                retry_at = 0,
-                frozen = was_frozen,
-                freeze_at = freeze_at,
-                hp = hp,
-                d2 = d2,
-            }
+            if was_frozen then call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, false) end
+            local ok, posed = start_on_guest(h, emote)
+            if ok then
+                lock_guest_state(h, true, posed)
+                guests[h] = {
+                    posed = posed,
+                    clip = emote.pose or emote.id,
+                    retry_pose = false,
+                    retry_at = 0,
+                    frozen = false,
+                    freeze_at = 0,
+                    hp = hp,
+                    d2 = d2,
+                }
+            else
+                release_guest(h)
+                guests[h] = nil
+            end
         end
         if idx % 60 == 0 then
             yield_tick()
@@ -1941,7 +1996,7 @@ local function do_walk(on: boolean)
         if not walk_mbr then
             prime_walk(ped, current.walk_speed)
         end
-        pose_play(ped, current.pose .. "_move", { keep_phase = "1" })
+        pose_play(ped, current.move_pose or (current.pose .. "_move"), { keep_phase = "1" })
     else
         walking = false
         ui.walking = false
@@ -1969,18 +2024,24 @@ local function do_fallback(h: string, clip: string, reason: string?)
         return
     end
     local g = guests[h]
-    if g and g.posed and sync_emote then
+    if g and g.posed and sync_emote and g.clip == clip then
         pose_stop(h)
         g.posed = false
-        if reason == "no_skel" or reason == "no_pass" or reason == "lost" or reason == "full" then
+        if reason == "no_skel" or reason == "no_pass" or reason == "no_tracks" or reason == "lost" or reason == "full" then
             g.retry_pose = true
             g.retry_at = sync_clock + RESCAN_INTERVAL
         end
         if exists(h) then
+            if g.frozen then call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, false) end
+            g.frozen = false
             set_ik_enabled(h, true)
+            lock_guest_state(h, true, false)
             -- Clear TASK_STAND_STILL before starting fallback scenario so the NPC never freezes stiff
             clear_tasks(h, true)
-            start_scenario(h, sync_emote.hash or DEFAULT_DANCE)
+            if not start_scenario(h, sync_emote.hash or DEFAULT_DANCE) then
+                release_guest(h)
+                guests[h] = nil
+            end
         end
     end
 end
@@ -2218,20 +2279,40 @@ if MenuBridge then
             main_page:set_label("max", max_label())
         end)
 
-        -- the emotes, 20 to a page
+        -- Reuse 20 actions: eagerly registering 1,277 entries exceeds the VM budget.
         local per = 20
-        for p = 1, math.ceil(#rdr_emotes / per) do
-            local first, last = (p - 1) * per + 1, math.min(p * per, #rdr_emotes)
-            local page = bridge:add_menu(`vi_emotes_rdr_{p}`, `VI Emotes: {first}-{last}`, "")
-            for i = first, last do
-                local emote = rdr_emotes[i]
-                local new_tag = if emote.is_experimental then "  [EXP]" elseif emote.is_new then "  [NEW]" else ""
-                local mark = if emote.walk then "  (W)" else ""
-                page:add_action(`e{i}`, emote.label .. new_tag .. mark, "", function()
-                    enqueue({ kind = "play", emote = emote })
-                end)
+        local menu_page = 1
+        local menu_pages = math.ceil(#rdr_emotes / per)
+        local page = bridge:add_menu("vi_emotes_rdr", "VI Emotes: Browse", "Browse all emotes, 20 at a time")
+        local function update_browser()
+            for slot = 1, per do
+                local emote = rdr_emotes[(menu_page - 1) * per + slot]
+                local label = "(empty)"
+                if emote then
+                    label = emote.label .. (if emote.is_experimental then "  [EXP]" elseif emote.is_new then "  [NEW]" else "") .. (if emote.walk then "  (W)" else "")
+                end
+                page:set_label(`e{slot}`, label)
             end
+            page:set_label("previous", `Previous page ({menu_page}/{menu_pages})`)
+            page:set_label("next", `Next page ({menu_page}/{menu_pages})`)
         end
+        page:add_action("previous", "Previous page", "", function()
+            menu_page = (menu_page - 2) % menu_pages + 1
+            update_browser()
+        end)
+        page:add_action("next", "Next page", "", function()
+            menu_page = menu_page % menu_pages + 1
+            update_browser()
+        end)
+        for slot = 1, per do
+            page:add_action(`e{slot}`, "Loading emote", "", function()
+                local emote = rdr_emotes[(menu_page - 1) * per + slot]
+                if emote then
+                    enqueue({ kind = "play", emote = emote })
+                end
+            end)
+        end
+        update_browser()
         bridge:sync(true)
     end)
     if not ok then
@@ -2503,14 +2584,15 @@ local function wheel_input()
 end
 
 -- "forward" (W, or the left stick) and "other" moves (A, S, D, SPACE)
-local function move_keys(): (boolean, boolean)
+local function move_keys(): (boolean, boolean, boolean)
     local fwd = key_down("W")
-    local other = key_down("A") or key_down("S") or key_down("D") or key_down("SPACE")
+    local other = key_down("A") or key_down("S") or key_down("D")
+    local jump = key_down("SPACE")
     local lx, ly = pad_axis("LX"), pad_axis("LY")
-    if lx * lx + ly * ly > 0.25 then
+    if lx * lx + ly * ly > 0.04 then
         fwd = true -- the stick walks the way it points, like Fortnite
     end
-    return fwd, other
+    return fwd, other, jump
 end
 
 local move_t = 0.0
@@ -2696,12 +2778,12 @@ vise.on_tick(function(dt: number)
 
     if not current then
         walk_asked = false
-    elseif settings.cancel_on_move and not ui.wheel_open then
-        local fwd, other = move_keys()
+    elseif not ui.wheel_open then
+        local fwd, other, jump = move_keys()
         local can_walk = current.walk and current_posed
-        if other and (not can_walk or current.forward_only) then
+        if jump or (other and can_walk and current.forward_only) then
             ask_stop()
-        elseif fwd and not can_walk then
+        elseif (fwd or other) and not can_walk and settings.cancel_on_move then
             ask_stop()
         elseif (fwd or other) and can_walk then
             move_t = 0
@@ -2906,6 +2988,19 @@ local function wrap2(s: string, max_w: number): { string }
 end
 
 -- The RDR2 mod's wheel: 512 px images, hub radius ~100, icons on the ring at radius 178.
+local function draw_emote_icon(emote, x, y, size, alpha)
+    local region = if has_icons then ICON_ATLAS.icons[emote.id] else nil
+    if region and vise.ui.push_clip_rect and vise.ui.pop_clip_rect then
+        local scale = size / ICON_ATLAS.tile
+        vise.ui.push_clip_rect(x, y, size, size)
+        local drawn = vise.ui.draw_image(region[1], x - region[2] * scale, y - region[3] * scale,
+            region[4] * scale, region[5] * scale, 1, 1, 1, alpha)
+        vise.ui.pop_clip_rect()
+        if drawn then return true end
+    end
+    return emote.icon ~= nil and vise.ui.draw_image(emote.icon, x, y, size, size, 1, 1, 1, alpha)
+end
+
 local function draw_wheel(vw: number, vh: number)
     local size = math.min(vw, vh) * 0.62
     local scale = size / 512
@@ -2933,7 +3028,7 @@ local function draw_wheel(vw: number, vh: number)
                 local sel = ui.slot == i
                 local s = if sel then icon * 1.12 else icon
                 local alpha = if sel then 1 else 0.72
-                local drawn = emote.icon ~= nil and vise.ui.draw_image(emote.icon, x - s / 2, y - s / 2, s, s, 1, 1, 1, alpha)
+                local drawn = draw_emote_icon(emote, x - s / 2, y - s / 2, s, alpha)
                 if not drawn then
                     with_font(fonts.small, function()
                         local lines = wrap2(string.upper(emote.label), 120 * scale)

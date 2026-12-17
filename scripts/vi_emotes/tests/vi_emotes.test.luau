@@ -55,7 +55,7 @@ T.test("loads the RDR2 catalog", function()
     T.fake("ENTITY::GET_ENTITY_COORDS", "v3", 10, 20, 30)
     T.fake("ENTITY::GET_ENTITY_HEADING", "f32", 1.5)
     T.fake("ENTITY::GET_ENTITY_HEALTH", "i32", 200)
-    T.logged("128 emotes in 16 wheel pages")
+    T.logged("1277 emotes in 160 wheel pages")
     T.logged("ready: hold B")
 end)
 

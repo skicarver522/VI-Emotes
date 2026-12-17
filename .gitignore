@@ -7,6 +7,7 @@
 *.exe
 *.asi
 *.dll
+poseplug/build/read-reference/
 
 # Release archives & local runtime data
 *.zip

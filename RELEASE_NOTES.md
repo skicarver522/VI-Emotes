@@ -1,38 +1,30 @@
-## VI Emotes v1.2
+# 1.3.1 — Finger correction
 
-Major content, animation-engine, and performance update bringing **11 new Fortnite emotes (129 total across 17 wheel pages)**, our first **Experimental Prop Emote (`Office Chariot`)**, major **arm/shoulder/cloth stability & stutter fixes**, and **Hold-Only wheel mode** as the new default.
+- Fixed the finger chains in the 1,158 imported animations. Palm bones now map to the palm, and each finger joint reaches its matching joint, including the fingertips.
+- Kept the existing root movement, hips, spine, arms and legs unchanged.
 
-### What's New in v1.2
+Restart the game after installing so cached animations reload. The correction passed offline checks; in-game hand poses still need checking.
 
-- **Experimental Prop Emote Engine (`EXP` badge) — Office Chariot**:
-  - Added **Office Chariot** (Page 1, Slot 1 — marked **`EXP` / `EXPERIMENTAL PROP`** on the wheel and in the VISE menu) as a first experimental test of prop-based emotes in GTA VI.
-  - Spawns, ground-aligns, and tracks a native GTA VI swivel office chair (`prop_am_chair_office_01a`) directly to the ped's live hip bones (`SKEL_L_Thigh` / `SKEL_R_Thigh`) with zero timer drift, synced Fortnite intro + loop SFX, full traversal locomotion (`W` / Left Stick), and standing-only grounding (`kClipGroundStandingOnly`) so the chair stays anchored on the ground while the character sits cleanly on the cushion.
-  - *Note: Prop support is marked **Experimental** — minor alignment quirks on steep slopes/curbs or rapid NPC crowd spawns may still occur and will be refined in future updates.*
+# 1.3.0 — Experimental props
 
-- **10 Additional New Fortnite Emotes (129 total, 17 Wheel Pages)**:
-  - **PINKY UP**, **IShowFlip**, **REDRED**, **SHE DID IT AGAIN**, **She Bugging (Whatchu Gonna Do)**, **Music Box Mannequin** *(traversal `W`)*, **Cry For Me**, **6 Foot 7 Foot**, **It's Me**, and **Jump**.
+- Merged upstream v1.2's prop engine, arm stability changes and asynchronous audio loading.
+- Added the Office Chariot chair to the existing imported dance, including NPC sync.
+- Added independent ownership and cleanup for multiple props per dance. Existing world objects are left alone.
+- Added IShowFlip, bringing the catalog to 1,277 emotes. Ten of upstream's eleven additions were already included, so they weren't duplicated.
+- Kept the imported pelvis/spine corrections, music loop trimming, icons, wheel order and NPC recovery fixes.
 
-- **Animation Engine, Arm/Shoulder & Loop Fixes (`vi-emotes-pose.asi` v1.0.15)**:
-  - Fixed progressive shoulder/forearm twisting and sleeve clipping after loops or repeated emote switches (proper arm helper & roll-bone reset across `crExpressions` and `cloth_job`).
-  - Eliminated the brief crossed-arms GTA idle pose flash when switching directly from one emote to another.
-  - Fixed **Take The L** loop seam, **Best Mates** loop pacing, **IShowFlip** audio sync, and rebuilt **Music Box Mannequin** with its complete sequence.
+Office Chariot is the currently configured prop emote. Other Fortnite prop meshes and prop animations still need extraction and conversion.
 
-- **Zero-Stutter Switching & Wheel Scrolling**:
-  - Moved XAudio2 WAV loading onto an asynchronous background thread so switching emotes never stalls the game thread.
-  - Added a 64-clip RAM cache, faster `.vian` seam scanning, and background wheel icon pre-warming (2 PNGs per HUD frame) so flipping across all 17 wheel pages is smooth.
+# VI Emotes 1.2.2
 
-- **Input & UX Improvements**:
-  - **Quick-Tap Emote Toggle (`Quick-tap emote` — OFF by default)**: resolves Hold-Only Wheel Mode (#7) — quick-tapping `D-Pad Left` / `B` now does nothing by default (no accidental emotes or pop-up toast in menus/phone), and can be re-enabled anytime in **`Insert` -> `Extensions & Custom Menus` -> `VI Emotes` -> `Quick-tap emote`**.
-  - **Controller Menu Conflict Fix**: suppressed VISE / Kerosene shortcut triggers while the emote wheel is open so `D-Pad Left` + `L1`/`R1` page cycling works cleanly without opening other mod menus.
+- 1,276 emotes with full animations, audio, and icons, including 1,158 added Fortnite emotes.
+- 160 added traversal emotes.
+- Fixed the hips/back on the added animations.
+- Fixed long silent gaps when imported music repeats.
+- Fixed NPCs freezing or staying on an older dance.
+- Restored the original icons and packed the full icon set into five textures.
+- Updated to pose plugin 1.0.8.
 
----
+For a new install, download the full collection and then apply the 1.2.2 update. Existing full installs only need the update. Close the game before installing and restart afterward.
 
-### Which File Should I Download?
-- **Fresh install (or upgrading from v1.0.0)?** -> Download **`VI-Emotes-v1.2.zip`** (full package with all 129 emotes, audio, icons, scripts, and `vi-emotes-pose.asi` v1.0.15) and extract it into your VISE root folder (`vodka\` or `larp-more-better\bin\`).
-- **Already have VI Emotes v1.1 or v1.1.1 installed?** -> Download **`VI-Emotes-v1.2-update.zip`** (lightweight upgrade pack with the new `vi-emotes-pose.asi`, updated scripts, fixed clips, and all 11 new emotes) and extract it into your VISE root folder, overwriting existing files.
-
-> **Requires VISE 0.6.2+** (ABI 1.7) on **VODKA 0.7.6+** or **larp-more-better 0.6.1+**.
-
-### Credits
-- Built on **[VISE](https://github.com/letilav0/VISE)** by `letilav0`.
-- Based on the RDR2 **[Emote Wheel and HUD](https://www.nexusmods.com/reddeadredemption2/mods/11628?tab=files&file_id=34928)** mod on Nexus Mods.
+Download links and controls are in the [README](README.md).

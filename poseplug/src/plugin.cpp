@@ -18,6 +18,7 @@
 #include <vise.hpp>
 
 #include "pose_core.hpp"
+#include "music_core.hpp"
 
 #include <windows.h>
 #include <xaudio2.h>
@@ -185,6 +186,7 @@ struct Active {
     std::atomic<int> expr_calls{0};
     std::atomic<int> job_skips{0};
     std::atomic<int> written{0};
+    std::atomic<bool> pose_applied{false};
     std::atomic<int> pos_written{0};
     std::atomic<int> no_track{0};
     std::atomic<int> shared{0};
@@ -321,6 +323,7 @@ class MusicPlayer {
         std::wstring intro_path;
         std::wstring loop_path;
         bool should_loop = true;
+        bool gapless = false;
     };
 
     std::mutex mtx_;
@@ -342,6 +345,7 @@ class MusicPlayer {
     bool has_loop_ = false;
     bool pending_loop_switch_ = false;
     bool should_loop_ = true;
+    bool gapless_ = false;
     bool paused_ = false;
     float vol_ = 0.55f;
 
@@ -390,6 +394,7 @@ class MusicPlayer {
                 has_intro_ = hi;
                 has_loop_ = hl;
                 should_loop_ = req.should_loop;
+                gapless_ = req.gapless;
                 // Respect any set_paused() / set_volume() calls that arrived while loading
                 const WAVEFORMATEX& first_fmt = hi ? intro_.fmt : loop_.fmt;
                 if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt)) || !voice_) {
@@ -402,15 +407,14 @@ class MusicPlayer {
                     b.AudioBytes = static_cast<UINT32>(intro_.pcm.size());
                     b.pAudioData = intro_.pcm.data();
                     b.Flags = hl ? 0u : XAUDIO2_END_OF_STREAM;
-                    if (!hl && should_loop_)
-                        b.LoopCount = XAUDIO2_LOOP_INFINITE;
+                    if (!hl) set_loop(b, intro_, should_loop_, gapless_);
                     voice_->SubmitSourceBuffer(&b);
                     if (hl) {
                         if (same_fmt(intro_.fmt, loop_.fmt)) {
                             XAUDIO2_BUFFER lb{};
                             lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                             lb.pAudioData = loop_.pcm.data();
-                            lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                            set_loop(lb, loop_, should_loop_, gapless_);
                             lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                             voice_->SubmitSourceBuffer(&lb);
                         } else {
@@ -421,7 +425,7 @@ class MusicPlayer {
                     XAUDIO2_BUFFER lb{};
                     lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                     lb.pAudioData = loop_.pcm.data();
-                    lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                    set_loop(lb, loop_, should_loop_, gapless_);
                     lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                     voice_->SubmitSourceBuffer(&lb);
                 }
@@ -487,6 +491,20 @@ class MusicPlayer {
                a.nSamplesPerSec == b.nSamplesPerSec && a.wBitsPerSample == b.wBitsPerSample;
     }
 
+    static void set_loop(XAUDIO2_BUFFER& buffer, const WavData& wav, bool repeat, bool gapless)
+    {
+        buffer.LoopCount = repeat ? XAUDIO2_LOOP_INFINITE : 0u;
+        if (repeat && gapless && wav.fmt.wFormatTag == WAVE_FORMAT_PCM && wav.fmt.wBitsPerSample == 16 &&
+            wav.fmt.nBlockAlign == wav.fmt.nChannels * sizeof(int16_t) && wav.fmt.nBlockAlign > 0) {
+            const auto region = pcm16_loop_region(reinterpret_cast<const int16_t*>(wav.pcm.data()),
+                wav.pcm.size() / wav.fmt.nBlockAlign, wav.fmt.nChannels, wav.fmt.nSamplesPerSec);
+            // PlayBegin remains zero: the initial cue delay plays once. Repeats skip
+            // only recovered near-silent edge padding, with a short guard at either end.
+            buffer.LoopBegin = region.begin;
+            buffer.LoopLength = region.length;
+        }
+    }
+
 public:
     bool available()
     {
@@ -498,7 +516,8 @@ public:
         return ok;
     }
 
-    bool play(const std::wstring& intro_path, const std::wstring& loop_path, bool should_loop, float vol, bool start_paused)
+    bool play(const std::wstring& intro_path, const std::wstring& loop_path, bool should_loop, float vol, bool start_paused,
+              bool gapless = false)
     {
         if (intro_path.empty() && loop_path.empty())
             return false;
@@ -515,7 +534,7 @@ public:
         }
         {
             std::unique_lock lk(req_mtx_);
-            pending_req_ = {gen, intro_path, loop_path, should_loop};
+            pending_req_ = {gen, intro_path, loop_path, should_loop, gapless};
             has_req_ = true;
         }
         if (req_ev_)
@@ -570,9 +589,9 @@ public:
                 XAUDIO2_BUFFER lb{};
                 lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                 lb.pAudioData = loop_.pcm.data();
-                lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                set_loop(lb, loop_, should_loop_, gapless_);
                 lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
-                voice_->SubmitSourceBuffer(&lb);
+                if (FAILED(voice_->SubmitSourceBuffer(&lb))) { stop_voice_locked(); return; }
                 if (!paused_)
                     voice_->Start(0);
             }
@@ -1891,6 +1910,7 @@ void apply(Active& a, float* frame, uint8_t* records, int rec_count, size_t fram
         }
     }
     bump_pass_counter(a, pass);
+    if (written >= 8) a.pose_applied.store(true, std::memory_order_release);
     if (written > 0 || pass == kPassPose || pass == kPassFastPose) {
         a.written.store(written, std::memory_order_relaxed);
         a.pos_written.store(pos_written, std::memory_order_relaxed);
@@ -2446,7 +2466,8 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
     if (old) {
         // Inherit standing idle calibration from old so switch is prepared before frame 0
         // (zero height jump, zero 1-frame cloth/expression pop).
-        if (old->state == state && old->prep.load(std::memory_order_acquire) == 1) {
+        if (old->state == state && old->prep.load(std::memory_order_acquire) == 1 &&
+            seh_bone_count(static_cast<const uint8_t*>(state)) == static_cast<int>(old->skel.parent.size())) {
             std::unique_lock lock(old->mtx);
             if (prepare_from_cached(*a, *old))
                 a->prep.store(1, std::memory_order_release);
@@ -2490,7 +2511,7 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
     const std::string_view json(payload.data ? payload.data : "", payload.len);
     const std::string cmd = json_str(json, "cmd");
     if (cmd == "hello") {
-        status(R"({"cmd":"ready","version":"1.0.15","music":"1"})");
+        status(R"({"cmd":"ready","version":"1.1.0","music":"1"})");
         return;
     }
     if (cmd == "pause") {
@@ -2505,7 +2526,8 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         const bool should_loop = json_str(json, "loop_flag") != "0";
         const std::string vs = json_str(json, "vol");
         const float vol = vs.empty() ? 0.55f : std::strtof(vs.c_str(), nullptr);
-        if (!g_music.play(intro_w, loop_w, should_loop, vol, g.paused.load(std::memory_order_acquire)))
+        if (!g_music.play(intro_w, loop_w, should_loop, vol, g.paused.load(std::memory_order_acquire),
+                          json_str(json, "gapless") == "1"))
             status(R"({"cmd":"music_fail"})");
         return;
     }
@@ -2679,9 +2701,12 @@ void tick_slot(Slot& sl, int index, bool& logged)
     // dropping the NPC into a frozen stand-still state.
     void* ped = seh_handle_to_entity(g.handle_to_entity, a->handle);
     void* st = ped ? seh_ped_skeleton(g.ped_skeleton, ped) : nullptr;
-    if (st != a->state) {
+    const int live_bones = is_valid_ptr(st) ? seh_bone_count(static_cast<const uint8_t*>(st)) : -1;
+    const bool layout_changed = a->prep.load(std::memory_order_acquire) == 1 && live_bones > 0 &&
+                                live_bones != static_cast<int>(a->skel.parent.size());
+    if (st != a->state || layout_changed) {
         const bool stopping = a->t_stop.load(std::memory_order_acquire) > 0;
-        if (!stopping && is_valid_ptr(ped) && is_valid_ptr(st) && a->clip_ref) {
+        if (!stopping && is_valid_ptr(ped) && is_valid_ptr(st) && live_bones > 0 && live_bones <= kMaxBones && a->clip_ref) {
             auto* nb = new Active();
             nb->clip_ref = a->clip_ref;
             nb->clip = a->clip;
@@ -2725,22 +2750,25 @@ void tick_slot(Slot& sl, int index, bool& logged)
     }
     const int prep_val = a->prep.load(std::memory_order_acquire);
     const double age = anow - a->t_created;
-    if (!a->reported.load() && (a->calls.load() > 0 || a->cloth_calls.load() > 0 || a->expr_calls.load() > 0 || (index == 0 && age > 1.5))) {
+    if (!a->reported.load() && (a->calls.load() > 0 || a->cloth_calls.load() > 0 || a->expr_calls.load() > 0 || age > 1.5)) {
         std::unique_lock lock(a->mtx, std::try_to_lock);
-        if (lock.owns_lock() && a->prep.load(std::memory_order_relaxed) != 0) {
+        const bool has_tracks = a->pose_applied.load(std::memory_order_acquire);
+        if (lock.owns_lock() && (a->prep.load(std::memory_order_relaxed) < 0 ||
+                               (a->prep.load(std::memory_order_relaxed) == 1 && has_tracks))) {
             const int pv = a->prep.load(std::memory_order_relaxed);
             a->reported = true;
             if (index == 0 || pv != 1)
                 plog(pv == 1 ? VISE_LOG_INFO : VISE_LOG_WARN, "vi-emotes-pose: slot %d: %s", index, a->note.c_str());
             status(std::string(R"({"cmd":"prepared","ok":")") + (pv == 1 ? "1" : "0") + R"(","ped":")" +
                    hex_of(a->handle) + R"(","clip":")" + a->clip_name + R"("})");
-        } else if (index == 0 && age > 1.5 && a->calls.load() == 0 && prep_val == 0) {
-            // Only timeout slot 0 (the player, always rendered). Off-screen NPCs are frustum-culled
-            // by GTA VI until the camera turns toward them; keeping their slot armed ensures they
-            // start dancing on the very first frame they enter view instead of standing frozen.
+        } else if (lock.owns_lock() && age > 1.5 && (prep_val == 0 || !has_tracks)) {
+            // A request is not proof of playback. Let Lua run a live fallback and retry
+            // culled/unwritable NPCs instead of locking them in TASK_STAND_STILL forever.
             a->reported = true;
-            plog(VISE_LOG_WARN, "vi-emotes-pose: slot %d: the pose pass never ran for this skeleton", index);
-            status(std::string(R"({"cmd":"prepared","ok":"0","reason":"no_pass","ped":")") + hex_of(a->handle) +
+            if (index == 0)
+                plog(VISE_LOG_WARN, "vi-emotes-pose: slot %d: no usable pose tracks for this skeleton", index);
+            const char* reason = prep_val == 0 ? "no_pass" : "no_tracks";
+            status(std::string(R"({"cmd":"prepared","ok":"0","reason":")") + reason + R"(","ped":")" + hex_of(a->handle) +
                    R"(","clip":")" + a->clip_name + R"("})");
         }
     }
@@ -2827,7 +2855,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return st;
     if (g.host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.7", "VI Emotes"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.1.0", "VI Emotes"); st != VISE_OK)
         return st;
     g.host = api;
     g.self_pid = GetCurrentProcessId();

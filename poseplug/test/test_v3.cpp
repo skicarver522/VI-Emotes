@@ -173,15 +173,33 @@ static int run(const Clip& clip, int convention)
                         on_chain = true;
                 if (!on_chain)
                     continue;
-                const float da = angle_deg(gp[c] - gp[b], rotate(want, V3{1, 0, 0}));
+                V3 expected_direction = rotate(want, V3{1, 0, 0});
+                if (clip.entries[e].flags & kBindDelta)
+                    expected_direction = rotate(mul(want, conj(r.basis)), wp[c] - wp[b]);
+                const float da = angle_deg(gp[c] - gp[b], expected_direction);
                 worst_dir = std::fmax(worst_dir, da);
                 if (da > 1.0f) {
                     if (++bad < 8)
                         std::printf("  t=%.2f %s -> %s direction off by %.2f deg\n", t, fb[b].name.c_str(), fb[c].name.c_str(), da);
                 }
             }
-            if (convention == 0) {
-                const float ra = qangle_deg(gq[b], want);
+            if (convention == 0 || (clip.flags & kClipAnatomicalFrame)) {
+                Q expected = want;
+                if (clip.entries[e].flags & kBindDelta) {
+                    expected = mul(mul(want, conj(r.basis)), wr[b]);
+                } else if (clip.flags & kClipAnatomicalFrame) {
+                    int c = -1, p = -1;
+                    for (int ce = clip.entries[e].child_entry, guard = 0; ce >= 0 && guard < 64; ce = clip.entries[ce].child_entry, ++guard)
+                        if ((c = r.entry_bone(s, ce)) >= 0) break;
+                    for (int pe = clip.entries[e].parent_entry, guard = 0; pe >= 0 && guard < 64; pe = clip.entries[pe].parent_entry, ++guard)
+                        if ((p = r.entry_bone(s, pe)) >= 0) break;
+                    V3 axis = rotate(wr[b], V3{1, 0, 0});
+                    if (c >= 0 && len(wp[c] - wp[b]) > 1e-5f) axis = wp[c] - wp[b];
+                    else if (p >= 0 && len(wp[b] - wp[p]) > 1e-5f) axis = wp[b] - wp[p];
+                    const Q reference = anatomical_frame(axis, rotate(turn, V3{0, 1, 0}), rotate(turn, V3{0, 0, 1}));
+                    expected = mul(want, mul(conj(reference), wr[b]));
+                }
+                const float ra = qangle_deg(gq[b], expected);
                 worst_rot = std::fmax(worst_rot, ra);
                 if (ra > 1.0f && ++bad < 8)
                     std::printf("  t=%.2f %s rotation off by %.2f deg\n", t, fb[b].name.c_str(), ra);
@@ -225,8 +243,10 @@ static int run(const Clip& clip, int convention)
                 c = std::fmin(c, std::fmin(gp[lto].z - r.ref_toe_z, gp[rto].z - r.ref_toe_z));
             min_clear = std::fmin(min_clear, c);
         }
-        const float basis_err = qangle_deg(r.basis, qz(210));
-        const bool g_ok = r.used_live_idle && r.used_live_basis && std::fabs(min_clear) < 0.005f && basis_err < 1.0f;
+        const float basis_err = qangle_deg(r.basis, mul(qz(210), conj(clip.body)));
+        // Riders and airborne clips may keep both feet above the floor for their entire
+        // animation. Grounding must prevent penetration, not force an artificial contact.
+        const bool g_ok = r.used_live_idle && r.used_live_basis && min_clear >= -0.005f && basis_err < 1.0f;
         std::printf("  grounding+facing (root=%d, live=%d, lbasis=%d, scale=%.2f, bias=%+.3fm): min foot %+.4fm, basis err %.2f deg: %s\n",
                     r.root_bone, r.used_live_idle ? 1 : 0, r.used_live_basis ? 1 : 0, r.scale, r.ground_bias, min_clear,
                     basis_err, g_ok ? "PASS" : "FAIL");
