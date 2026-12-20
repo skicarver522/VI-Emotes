@@ -154,9 +154,21 @@ struct Clip {
     V3 loop_start_off{};     // off[loop_start]
     std::vector<Q> loop_start_q; // normalized q[loop_start] per entry
 
+    // Set by loop_fix.hpp: once playback reaches frame `skip_at`, the next `skip` frames are passed over. The data,
+    // and so every frame number shared with the prop tracks, stays as it is in the file.
+    uint32_t skip_at = 0, skip = 0;
+
     [[nodiscard]] size_t stride() const { return 3 + 4 * entries.size(); }
-    [[nodiscard]] float duration() const { return frames > 0 ? frames / fps : 0.0f; }
-    [[nodiscard]] float intro_duration() const { return loop_start / fps; }
+    [[nodiscard]] float duration() const { return frames > 0 ? (frames - skip) / fps : 0.0f; }
+    [[nodiscard]] float intro_duration() const { return (loop_start - skip) / fps; }
+
+    // frame of the file at time t, before the loop wraps it
+    [[nodiscard]] float file_frame(float t) const
+    {
+        const float f = std::fmax(0.0f, t * fps);
+        return skip && f >= static_cast<float>(skip_at) ? f + static_cast<float>(skip) : f;
+    }
+    [[nodiscard]] uint32_t after(uint32_t f) const { return skip && f + 1 == skip_at ? skip_at + skip : f + 1; }
 
     bool load(const wchar_t* path, std::string& err)
     {
@@ -213,6 +225,12 @@ struct Clip {
             err = "not a VI Emotes pose file (version 2, 3 or 4)";
             return false;
         }
+        close_loop();
+        return true;
+    }
+
+    void close_loop()
+    {
         // Precompute C1-smooth shortest-path loop-seam closure toward loop_start so non-cyclic
         // source loops wrap cleanly without 1-frame snaps or shoulder/arm wind-up overshoot.
         loop_blend = 0.0f;
@@ -274,13 +292,12 @@ struct Clip {
             else if (seam_deg > 6.0f || seam_off > 0.012f)
                 loop_blend = std::fmin(3.0f, L * 0.12f);
         }
-        return true;
     }
 
     // frame position at time t: the intro once, then the loop part over and over
     void frame_at(float t, uint32_t& f0, uint32_t& f1, float& a) const
     {
-        float fpos = std::fmax(0.0f, t * fps);
+        float fpos = file_frame(t);
         const float n = static_cast<float>(frames);
         const float ls = static_cast<float>(loop_start);
         if (loop && fpos >= n) {
@@ -293,7 +310,7 @@ struct Clip {
             f0 = frames - 1;
         a = fpos - std::floor(fpos);
         if (f0 + 1 < frames)
-            f1 = f0 + 1;
+            f1 = after(f0);
         else
             f1 = loop ? loop_start : f0;
     }
@@ -303,7 +320,7 @@ struct Clip {
     {
         const size_t nb = entries.size();
         out.resize(nb);
-        float fpos = std::fmax(0.0f, t * fps);
+        float fpos = file_frame(t);
         const float n = static_cast<float>(frames);
         const float ls = static_cast<float>(loop_start);
         if (loop && fpos >= n) {
@@ -326,7 +343,7 @@ struct Clip {
         if (f0 >= frames)
             f0 = frames - 1;
         const float a = fpos_c - std::floor(fpos_c);
-        uint32_t f1 = (f0 + 1 < frames) ? (f0 + 1) : ((loop && bw <= 0.0f) ? loop_start : f0);
+        uint32_t f1 = (f0 + 1 < frames) ? after(f0) : ((loop && bw <= 0.0f) ? loop_start : f0);
         const float* p0 = &data[f0 * stride()];
         const float* p1 = &data[f1 * stride()];
         off = {p0[0] + (p1[0] - p0[0]) * a, p0[1] + (p1[1] - p0[1]) * a, p0[2] + (p1[2] - p0[2]) * a};

@@ -17,6 +17,7 @@
 
 #include <vise.hpp>
 
+#include "loop_fix.hpp"
 #include "pose_core.hpp"
 
 #include <windows.h>
@@ -344,7 +345,10 @@ struct Plugin {
 struct WavData {
     WAVEFORMATEX fmt{};
     std::vector<uint8_t> pcm;
+    uint32_t loop_begin = 0, loop_length = 0; // sample frames; 0 = all of it
 };
+
+float match_to_dance(const std::wstring& wav_path, WavData& intro, WavData& loop, bool& has_intro, bool has_loop);
 
 bool load_wav_file(const std::wstring& path, WavData& out)
 {
@@ -392,6 +396,14 @@ bool load_wav_file(const std::wstring& path, WavData& out)
     return ok && have_fmt && have_data;
 }
 
+// Where the music is heard from. The default is the file's own stereo, wide open.
+struct MusicPlace {
+    float left = 1.0f;       // 0..1 per ear
+    float right = 1.0f;
+    float spread = 1.0f;     // 1 = the file's own stereo, 0 = mono
+    float cutoff = 20000.0f; // low-pass, Hz
+};
+
 class MusicPlayer {
     using XAudio2CreateFn = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
 
@@ -423,9 +435,11 @@ class MusicPlayer {
     bool has_loop_ = false;
     bool pending_loop_switch_ = false;
     bool should_loop_ = true;
+    float speed_ = 1.0f; // keeps an imported song in step with its dance
     bool paused_ = false;
     uint64_t active_gen_ = 0;
     float vol_ = 0.55f;
+    MusicPlace place_{};
 
     static DWORD WINAPI loader_proc(LPVOID param)
     {
@@ -470,7 +484,7 @@ class MusicPlayer {
                     continue;
                 // Disk I/O runs completely off the game tick thread with zero locks held
                 WavData in_w{}, lp_w{};
-                const bool hi = !req.intro_path.empty() && load_wav_file(req.intro_path, in_w);
+                bool hi = !req.intro_path.empty() && load_wav_file(req.intro_path, in_w);
                 if (req.gen != latest_gen_.load(std::memory_order_acquire))
                     continue;
                 const bool hl = !req.loop_path.empty() && load_wav_file(req.loop_path, lp_w);
@@ -478,6 +492,7 @@ class MusicPlayer {
                     continue;
                 if (!hi && !hl)
                     continue;
+                const float speed = req.should_loop && hl ? match_to_dance(req.loop_path, in_w, lp_w, hi, hl) : 1.0f;
 
                 std::unique_lock lock(mtx_);
                 if (req.gen != latest_gen_.load(std::memory_order_acquire))
@@ -490,13 +505,16 @@ class MusicPlayer {
                 has_intro_ = hi;
                 has_loop_ = hl;
                 should_loop_ = req.should_loop;
+                speed_ = speed;
                 // Respect any set_paused() / set_volume() calls that arrived while loading
                 const WAVEFORMATEX& first_fmt = hi ? intro_.fmt : loop_.fmt;
-                if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt)) || !voice_) {
+                if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt, XAUDIO2_VOICE_USEFILTER)) || !voice_) {
                     stop_voice_locked();
                     continue;
                 }
                 voice_->SetVolume(vol_);
+                apply_place_locked();
+                voice_->SetFrequencyRatio(speed_);
                 active_gen_ = req.gen;
                 if (hi) {
                     XAUDIO2_BUFFER b{};
@@ -512,6 +530,8 @@ class MusicPlayer {
                             lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                             lb.pAudioData = loop_.pcm.data();
                             lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                            lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                            lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                             lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                             voice_->SubmitSourceBuffer(&lb);
                         } else {
@@ -523,6 +543,8 @@ class MusicPlayer {
                     lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                     lb.pAudioData = loop_.pcm.data();
                     lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                    lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                    lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                     lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                     voice_->SubmitSourceBuffer(&lb);
                 }
@@ -565,6 +587,36 @@ class MusicPlayer {
             return false;
         }
         return true;
+    }
+
+    void apply_place_locked()
+    {
+        if (!voice_ || !master_)
+            return;
+        XAUDIO2_VOICE_DETAILS in{}, out{};
+        voice_->GetVoiceDetails(&in);
+        master_->GetVoiceDetails(&out);
+        // Mono and stereo music on anything with a front left and right; the rest keeps XAudio2's own mix
+        if (in.InputChannels <= 2 && out.InputChannels >= 2 && out.InputChannels <= XAUDIO2_MAX_AUDIO_CHANNELS) {
+            float m[2 * XAUDIO2_MAX_AUDIO_CHANNELS]{}; // [in + channels_in * out]; out 0 and 1 = front left, right
+            if (in.InputChannels == 1) {
+                m[0] = place_.left;
+                m[1] = place_.right;
+            } else {
+                const float own = 0.5f + 0.5f * place_.spread;
+                const float other = 0.5f - 0.5f * place_.spread;
+                m[0] = place_.left * own;
+                m[1] = place_.left * other;
+                m[2] = place_.right * other;
+                m[3] = place_.right * own;
+            }
+            voice_->SetOutputMatrix(master_, in.InputChannels, out.InputChannels, m);
+        }
+        XAUDIO2_FILTER_PARAMETERS f{LowPassFilter, 1.0f, 1.0f}; // 1, 1 = no filtering
+        const float rate = static_cast<float>(in.InputSampleRate);
+        if (rate > 0.0f && place_.cutoff * 6.0f < rate)
+            f.Frequency = 2.0f * std::sin(3.14159265f * place_.cutoff / rate);
+        voice_->SetFilterParameters(&f);
     }
 
     void stop_voice_locked()
@@ -614,6 +666,7 @@ public:
                 voice_->Stop(0);
             paused_ = start_paused;
             vol_ = std::fmax(0.0f, std::fmin(2.5f, vol));
+            place_ = {};
         }
         {
             std::unique_lock lk(req_mtx_);
@@ -658,6 +711,16 @@ public:
             voice_->SetVolume(vol_);
     }
 
+    void set_place(const MusicPlace& p)
+    {
+        std::unique_lock lock(mtx_);
+        place_.left = std::fmax(0.0f, std::fmin(1.0f, p.left));
+        place_.right = std::fmax(0.0f, std::fmin(1.0f, p.right));
+        place_.spread = std::fmax(0.0f, std::fmin(1.0f, p.spread));
+        place_.cutoff = std::fmax(200.0f, std::fmin(20000.0f, p.cutoff));
+        apply_place_locked();
+    }
+
     void set_paused(bool p)
     {
         std::unique_lock lock(mtx_);
@@ -686,12 +749,16 @@ public:
             voice_->Stop(0);
             voice_->DestroyVoice();
             voice_ = nullptr;
-            if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt)) && voice_) {
+            if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt, XAUDIO2_VOICE_USEFILTER)) && voice_) {
                 voice_->SetVolume(vol_);
+                apply_place_locked();
+                voice_->SetFrequencyRatio(speed_);
                 XAUDIO2_BUFFER lb{};
                 lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                 lb.pAudioData = loop_.pcm.data();
                 lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                 lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                 voice_->SubmitSourceBuffer(&lb);
                 if (!paused_)
@@ -2625,6 +2692,35 @@ void free_retired()
     }
 }
 
+// The song of an imported emote, joined and looped to fit its dance (loop_fix.hpp). Runs on the music loader thread.
+float match_to_dance(const std::wstring& wav_path, WavData& intro, WavData& loop, bool& has_intro, bool has_loop)
+{
+    const size_t end = wav_path.find_last_of(L'\\');
+    const size_t start = end == std::wstring::npos || !end ? end : wav_path.find_last_of(L'\\', end - 1);
+    if (start == std::wstring::npos)
+        return 1.0f;
+    const std::wstring name = wav_path.substr(start + 1, end - start - 1);
+    if (name.compare(0, 3, L"fn_") != 0)
+        return 1.0f;
+    Clip clip;
+    std::string err;
+    for (const std::wstring& dir : g.poses_dirs) {
+        if (!clip.load((dir + name + L".vian").c_str(), err)) {
+            clip = Clip{};
+            continue;
+        }
+        loopfix::Music m{{intro.fmt, std::move(intro.pcm)}, {loop.fmt, std::move(loop.pcm)}, has_intro, has_loop};
+        const float speed = loopfix::Match(m, clip);
+        intro.pcm = std::move(m.intro.pcm);
+        loop.pcm = std::move(m.loop.pcm);
+        loop.loop_begin = m.loop.begin;
+        loop.loop_length = m.loop.length;
+        has_intro = m.hasIntro;
+        return speed;
+    }
+    return 1.0f;
+}
+
 std::shared_ptr<const Clip> get_clip(const std::string& name, std::string& err)
 {
     const double t = now_s();
@@ -2641,6 +2737,8 @@ std::shared_ptr<const Clip> get_clip(const std::string& name, std::string& err)
         const std::wstring path = dir + std::wstring(name.begin(), name.end()) + L".vian";
         err.clear();
         if (c->load(path.c_str(), err)) {
+            if (name.compare(0, 3, "fn_") == 0)
+                loopfix::FixClip(*c); // before it is shared: other threads only ever see the fixed clip
             std::lock_guard lk(g.clips_mtx);
             auto [it, inserted] = g.clips.emplace(name, c);
             g.clip_used[name] = t;
@@ -2976,6 +3074,17 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         const std::string vs = json_str(json, "vol");
         if (!vs.empty())
             g_music.set_volume(std::strtof(vs.c_str(), nullptr));
+        // An older vi_emotes.luau sends only `vol`
+        MusicPlace place{};
+        const std::string ls = json_str(json, "left"), rs = json_str(json, "right");
+        const std::string ss = json_str(json, "spread"), cs = json_str(json, "cut");
+        if (!ls.empty() && !rs.empty() && !ss.empty() && !cs.empty()) {
+            place.left = std::strtof(ls.c_str(), nullptr);
+            place.right = std::strtof(rs.c_str(), nullptr);
+            place.spread = std::strtof(ss.c_str(), nullptr);
+            place.cutoff = std::strtof(cs.c_str(), nullptr);
+            g_music.set_place(place);
+        }
         return;
     }
     if (cmd == "music_stop") {
