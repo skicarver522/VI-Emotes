@@ -43,71 +43,139 @@ namespace {
 
 using namespace vip;
 
-// ---- game build 1.0.2.1 ------------------------------------------------------------------------
-constexpr uint64_t kEvalPoseRva = 0x04DA5740u;
-constexpr uint8_t kEvalPoseStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
-// Fast/LOD pose job (runs instead of eval_pose for crowd/distant peds with skel_comp[0x71] != 0)
-constexpr uint64_t kFastPoseJobRva = 0x048AB040u;
-constexpr uint8_t kFastPoseJobStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
-// Cloth simulation job that runs before eval_pose and reads the ped's animation frame
-constexpr uint64_t kClothJobRva = 0x048B0590u;
-constexpr uint8_t kClothJobStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
-// crExpressions job (computes MH_* muscle helpers & RB_* roll bones from SKEL_* channels in frame)
-constexpr uint64_t kExprJobRva = 0x0435EC20u;
-constexpr uint8_t kExprJobStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC};
-// ECS component type index for skeleton component (verified via enqueue_pose at 0x048AA630)
-constexpr uint64_t kSkelCompIdxRva = 0x0AB7F600u;
-// Official GTA VI spatial ped grid (verified via PED::GET_CLOSEST_PED at 0x04BEB910 -> 0x04F8D270)
-constexpr uint64_t kPedSpatialGridPtrRva = 0x0AB72E08u;
-// Global entity pool table g_EntityPools[32] (verified via PED::GET_PED_NEARBY_PEDS at 0x04BEAE36)
-constexpr uint64_t kEntityPoolsRva = 0x0ABBE7C0u;
+// ---- per-build game offsets & calling convention -----------------------------------------------
+enum class GameAbi : uint8_t {
+    Win64,
+    SysV64,
+};
 
 struct GameFn {
     uint64_t rva;
     uint8_t start[10];
 };
-// handle -> entity pointer (what every native that takes a ped handle calls)
-constexpr GameFn kHandleToEntity{0x0526E340u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x86, 0x8F, 0x1C, 0xFB}};
-// entity pointer -> 16-byte script handle (called by PED::GET_PED_NEARBY_PEDS at 0x04BEAF12)
-constexpr GameFn kEntityToHandle{0x01FBBAC0u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xF8, 0x57}};
-// CPed* -> pose state (the rcx of eval_pose)
-constexpr GameFn kPedSkeleton{0x04E258A0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x43}};
-// CPed*, bone tag (joaat of "SKEL_...") -> bone index (PED::GET_PED_BONE_INDEX's body)
-constexpr GameFn kBoneIndex{0x04BEA240u, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x74}};
-// pose state, bone -> parent bone or -1
-constexpr GameFn kParentOf{0x04DA5A50u, {0x4C, 0x8B, 0x41, 0x18, 0x8B, 0x81, 0xD0, 0x01, 0x00, 0x00}};
-// enqueue_pose signature check (confirms kSkelCompIdxRva and job/owner offsets on 1.0.2.1)
-constexpr GameFn kEnqueuePose{0x048AA630u, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20}};
-// Spatial ped grid query & entity pool signature checks (confirm offsets on 1.0.2.1)
-constexpr GameFn kGetClosestPedBody{0x04BEB910u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57}};
-constexpr GameFn kQueryPedGrid{0x04F8D270u, {0x48, 0x83, 0xEC, 0x58, 0xC4, 0xE2, 0x79, 0x18, 0xC2, 0x4C}};
-constexpr GameFn kGetNearbyPedsBody{0x04BEAD50u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57}};
 
-// Engine pause flags (GTA VI 1.0.2.1):
-//   0x07446278: fwTimer::sm_uPauseFlags (set by Pause Menu UIApp 0x02356950 -> AddPauseReason(1))
-//   0x0ABBE2E0: fwTimer::sm_bUserPause  (set by MISC::SET_GAME_PAUSED)
-//   0x0ABBE2E1: fwTimer::sm_bSystemPause (set by system pause 0x008788B0)
-//   0x074F8AB8: Audio engine singleton pointer; *(uint32_t*)(aud + 0x0C) & 0x0C is Pause/System audio mute mask
-constexpr uint64_t kPauseTimerFlagRva = 0x07446278u;
-constexpr uint64_t kPauseUserFlagRva = 0x0ABBE2E0u;
-constexpr uint64_t kPauseSysFlagRva = 0x0ABBE2E1u;
-constexpr uint64_t kAudioEnginePtrRva = 0x074F8AB8u;
-constexpr GameFn kPauseTimerFn{0x04F7B6A0u, {0x80, 0x3D, 0xD1, 0xAB, 0x4C, 0x02, 0x00, 0x0F, 0x95, 0xC0}};
-constexpr GameFn kPauseUserFn{0x0523C900u, {0x8A, 0x05, 0xDA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC, 0xCC}};
-constexpr GameFn kPauseSysFn{0x0523C910u, {0x0F, 0xB6, 0x05, 0xCA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC}};
-constexpr GameFn kAudioEngineFn{0x052459F0u, {0x48, 0x8B, 0x05, 0xC1, 0x30, 0x2B, 0x02, 0xC3, 0xCC, 0xCC}};
+struct GameHook {
+    uint64_t rva;
+    uint8_t start[12];
+};
 
-// Engine shop menu / UI state (GTA VI 1.0.2.1):
-//   0x03E8E790: MISC::_ON_SHOP_MENU_TOGGLED(bool open)
-//   0x068BECC0: g_CurrentShopHash (0xFFFFFFFF outside shops; set by _TELEMETRY_SHOP_ENTRY, cleared by _TELEMETRY_SHOP_EXIT)
-//   0x0AB73228: UI state singleton pointer (+0x3128 ui_state, +0x311C script_ui_state_hash)
-constexpr uint64_t kShopToggleRva = 0x03E8E790u;
-constexpr uint8_t kShopToggleStart[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89};
-constexpr uint64_t kCurrentShopHashRva = 0x068BECC0u;
-constexpr uint64_t kUiStateMgrPtrRva = 0x0AB73228u;
-constexpr GameFn kShopEntryFn{0x026332B0u, {0x89, 0x0D, 0x0A, 0xBA, 0x28, 0x04, 0xC5, 0xF8, 0x10, 0x02}};
-constexpr GameFn kShopExitFn{0x05EB7C00u, {0xC5, 0xF8, 0x57, 0xC0, 0xC7, 0x05, 0xB2, 0x70, 0xA0, 0x00}};
-constexpr GameFn kUiStateFn{0x05F360A0u, {0x48, 0x8B, 0x05, 0x81, 0xD1, 0xC3, 0x04, 0x89, 0x88, 0x28}};
+struct BuildProfile {
+    const char* name;
+    GameAbi abi;
+
+    // Hook entry points
+    GameHook eval_pose;
+    GameHook fast_pose_job;
+    GameHook cloth_job;
+    GameHook expr_job;
+    GameHook shop_toggle;
+
+    // Global data RVAs
+    uint64_t skel_comp_idx_rva;
+    uint64_t ped_spatial_grid_ptr_rva;
+    uint64_t entity_pools_rva;
+    uint64_t pause_timer_flag_rva;
+    uint64_t pause_user_flag_rva;
+    uint64_t pause_sys_flag_rva;
+    uint64_t audio_engine_ptr_rva;
+    uint64_t current_shop_hash_rva;
+    uint64_t ui_state_mgr_ptr_rva;
+
+    // Function entry checks & callees
+    GameFn handle_to_entity;
+    GameFn entity_to_handle;
+    GameFn ped_skeleton;
+    GameFn bone_index;
+    GameFn parent_of;
+    GameFn enqueue_pose;
+    GameFn get_closest_ped_body;
+    GameFn query_ped_grid;
+    GameFn get_nearby_peds_body;
+    GameFn pause_timer_fn;
+    GameFn pause_user_fn;
+    GameFn pause_sys_fn;
+    GameFn audio_engine_fn;
+    GameFn shop_entry_fn;
+    GameFn shop_exit_fn;
+    GameFn ui_state_fn;
+};
+
+// Game build 1.0.2.1 (Windows x64)
+constexpr BuildProfile kBuild1021{
+    "1.0.2.1",
+    GameAbi::Win64,
+    // eval_pose (see VISE docs/re-deep/skeleton-pose-1.0.2.1.md)
+    {0x04DA5740u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}},
+    // Fast/LOD pose job (crowd/distant peds with skel_comp[0x71] != 0)
+    {0x048AB040u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}},
+    // Cloth simulation job that runs before eval_pose and reads the ped's animation frame
+    {0x048B0590u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}},
+    // crExpressions job (computes MH_* muscle helpers & RB_* roll bones from SKEL_* channels in frame)
+    {0x0435EC20u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC}},
+    // MISC::_ON_SHOP_MENU_TOGGLED(bool open)
+    {0x03E8E790u, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89}},
+    // ECS component type index for skeleton component (verified via enqueue_pose at 0x048AA630)
+    0x0AB7F600u,
+    // Official spatial ped grid (verified via PED::GET_CLOSEST_PED at 0x04BEB910 -> 0x04F8D270)
+    0x0AB72E08u,
+    // Global entity pool table g_EntityPools[32] (verified via PED::GET_PED_NEARBY_PEDS at 0x04BEAE36)
+    0x0ABBE7C0u,
+    // Engine pause flags & audio singleton:
+    //   fwTimer::sm_uPauseFlags, sm_bUserPause, sm_bSystemPause, audEngine singleton ptr
+    0x07446278u,
+    0x0ABBE2E0u,
+    0x0ABBE2E1u,
+    0x074F8AB8u,
+    // g_CurrentShopHash (0xFFFFFFFF outside shops) & UI state singleton ptr (+0x3128, +0x311C)
+    0x068BECC0u,
+    0x0AB73228u,
+    // handle -> entity pointer
+    {0x0526E340u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x86, 0x8F, 0x1C, 0xFB}},
+    // entity pointer -> 16-byte script handle
+    {0x01FBBAC0u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xF8, 0x57}},
+    // CPed* -> pose state (rcx of eval_pose)
+    {0x04E258A0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x43}},
+    // CPed*, bone tag (joaat of "SKEL_...") -> bone index
+    {0x04BEA240u, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x74}},
+    // pose state, bone -> parent bone or -1
+    {0x04DA5A50u, {0x4C, 0x8B, 0x41, 0x18, 0x8B, 0x81, 0xD0, 0x01, 0x00, 0x00}},
+    // enqueue_pose signature check
+    {0x048AA630u, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20}},
+    // Spatial ped grid query & entity pool signature checks
+    {0x04BEB910u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57}},
+    {0x04F8D270u, {0x48, 0x83, 0xEC, 0x58, 0xC4, 0xE2, 0x79, 0x18, 0xC2, 0x4C}},
+    {0x04BEAD50u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57}},
+    // Pause & audio signature checks
+    {0x04F7B6A0u, {0x80, 0x3D, 0xD1, 0xAB, 0x4C, 0x02, 0x00, 0x0F, 0x95, 0xC0}},
+    {0x0523C900u, {0x8A, 0x05, 0xDA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC, 0xCC}},
+    {0x0523C910u, {0x0F, 0xB6, 0x05, 0xCA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC}},
+    {0x052459F0u, {0x48, 0x8B, 0x05, 0xC1, 0x30, 0x2B, 0x02, 0xC3, 0xCC, 0xCC}},
+    // Shop & UI state signature checks
+    {0x026332B0u, {0x89, 0x0D, 0x0A, 0xBA, 0x28, 0x04, 0xC5, 0xF8, 0x10, 0x02}},
+    {0x05EB7C00u, {0xC5, 0xF8, 0x57, 0xC0, 0xC7, 0x05, 0xB2, 0x70, 0xA0, 0x00}},
+    {0x05F360A0u, {0x48, 0x8B, 0x05, 0x81, 0xD1, 0xC3, 0x04, 0x89, 0x88, 0x28}},
+};
+
+// Active build profile selected during vise_plugin_init.
+// Kept as a plain pointer so SEH (__try) helpers can read RVAs safely without touching C++ objects.
+const BuildProfile* g_build = &kBuild1021;
+
+bool build_name_equals(const vise_str_view_t& view, const char* expected)
+{
+    if (!view.data || view.len == 0 || !expected)
+        return false;
+    const size_t elen = std::strlen(expected);
+    return view.len == elen && std::memcmp(view.data, expected, elen) == 0;
+}
+
+const BuildProfile* select_build(const vise_target_image_info_v1& img)
+{
+    // Hosts running the PS5 01.003.001 ELF natively on PC (e.g. AyyLMAO) report "ps5-native"
+    // and use System V AMD64 ABI rather than Windows x64.
+    if (build_name_equals(img.build, "ps5-native"))
+        return nullptr;
+    return &kBuild1021;
+}
 
 using NativeWrapFn = void(void* ctx);
 
@@ -811,15 +879,15 @@ uint32_t seh_read_engine_pause(uint64_t base, bool timer_ok, bool aud_ok)
     __try {
         uint32_t bits = 0;
         if (timer_ok) {
-            if (*reinterpret_cast<const volatile uint8_t*>(base + kPauseTimerFlagRva) != 0)
+            if (*reinterpret_cast<const volatile uint8_t*>(base + g_build->pause_timer_flag_rva) != 0)
                 bits |= 0x1u;
-            if (*reinterpret_cast<const volatile uint8_t*>(base + kPauseUserFlagRva) != 0)
+            if (*reinterpret_cast<const volatile uint8_t*>(base + g_build->pause_user_flag_rva) != 0)
                 bits |= 0x2u;
-            if (*reinterpret_cast<const volatile uint8_t*>(base + kPauseSysFlagRva) != 0)
+            if (*reinterpret_cast<const volatile uint8_t*>(base + g_build->pause_sys_flag_rva) != 0)
                 bits |= 0x4u;
         }
         if (aud_ok) {
-            const uintptr_t aud = *reinterpret_cast<const volatile uintptr_t*>(base + kAudioEnginePtrRva);
+            const uintptr_t aud = *reinterpret_cast<const volatile uintptr_t*>(base + g_build->audio_engine_ptr_rva);
             if (aud >= 0x10000u && aud < 0x00007FFFFFFFFFFFull) {
                 const uint8_t active = *reinterpret_cast<const volatile uint8_t*>(aud + 0x08u);
                 if (active == 1) {
@@ -964,7 +1032,7 @@ int seh_query_ped_grid(uint64_t base, QueryPedGridFn* query_fn, float cx, float 
     __try {
         if (!query_fn || max_peds <= 0)
             return 0;
-        void* grid = *reinterpret_cast<void* const*>(base + kPedSpatialGridPtrRva);
+        void* grid = *reinterpret_cast<void* const*>(base + g_build->ped_spatial_grid_ptr_rva);
         if (!is_valid_ptr(grid))
             return 0;
         alignas(16) float center[4] = {cx, cy, cz, 0.0f};
@@ -1001,7 +1069,7 @@ int seh_scan_entity_ped_pool(uint64_t base, void* player_ped, void** out_peds, i
         const uint32_t player_id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(player_ped) + 0x9C);
         const uint32_t player_slot = player_id & 0x1FFFFu;
         const uint32_t pool_idx = (player_id >> 17) & 0x1Fu;
-        const uint8_t* const* pools = reinterpret_cast<const uint8_t* const*>(base + kEntityPoolsRva);
+        const uint8_t* const* pools = reinterpret_cast<const uint8_t* const*>(base + g_build->entity_pools_rva);
         const uint8_t* pool = pools[pool_idx];
         if (!is_valid_ptr(pool))
             return 0;
@@ -1363,7 +1431,7 @@ bool seh_job_extract(const void* job, uint64_t base, PassKind pass, void** out_s
         const uint8_t* comp_container = *reinterpret_cast<const uint8_t* const*>(owner + 0x98);
         if (!is_valid_ptr(comp_container))
             return false;
-        const uint8_t skel_comp_id = *reinterpret_cast<const uint8_t*>(base + kSkelCompIdxRva);
+        const uint8_t skel_comp_id = *reinterpret_cast<const uint8_t*>(base + g_build->skel_comp_idx_rva);
         const uint8_t slot_idx = comp_container[0xC0 + skel_comp_id];
         if (slot_idx == 0xFFu)
             return false;
@@ -3826,7 +3894,7 @@ void VISE_CALL on_tick(void*, double dt)
     {
         uint32_t shop_hash = 0xFFFFFFFFu;
         if (g.shop_hash_ready && g.base)
-            shop_hash = *reinterpret_cast<const volatile uint32_t*>(g.base + kCurrentShopHashRva);
+            shop_hash = *reinterpret_cast<const volatile uint32_t*>(g.base + g_build->current_shop_hash_rva);
         const bool in_shop = (shop_hash != 0xFFFFFFFFu && shop_hash != 0u);
         // Clear any stale shop_menu_open if the player left the shop interior (e.g. teleport/death/save load)
         if (g.last_reported_in_shop && !in_shop)
@@ -3841,7 +3909,7 @@ void VISE_CALL on_tick(void*, double dt)
                    R"(","in_shop":")" + (in_shop ? "1" : "0") + R"("})");
         }
         if (g.ui_state_ready && g.base) {
-            const uint8_t* mgr = *reinterpret_cast<const uint8_t* const volatile*>(g.base + kUiStateMgrPtrRva);
+            const uint8_t* mgr = *reinterpret_cast<const uint8_t* const volatile*>(g.base + g_build->ui_state_mgr_ptr_rva);
             if (is_valid_ptr(mgr)) {
                 const uint32_t us = *reinterpret_cast<const volatile uint32_t*>(mgr + 0x3128u);
                 const uint32_t sh = *reinterpret_cast<const volatile uint32_t*>(mgr + 0x311Cu);
@@ -4005,7 +4073,7 @@ void on_shop_menu_toggled(void* ctx)
 bool check_fn(const GameFn& f, const char* name)
 {
     if (std::memcmp(reinterpret_cast<const void*>(g.base + f.rva), f.start, sizeof(f.start)) != 0) {
-        plog(VISE_LOG_WARN, "vi-emotes-pose: %s does not match game build 1.0.2.1", name);
+        plog(VISE_LOG_WARN, "vi-emotes-pose: %s does not match game build %s", name, g_build->name);
         return false;
     }
     return true;
@@ -6006,34 +6074,40 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
     g.base = img.base_address;
-    if (!check_fn(kHandleToEntity, "handle_to_entity") || !check_fn(kPedSkeleton, "ped_skeleton_of") ||
-        !check_fn(kBoneIndex, "bone_index") || !check_fn(kParentOf, "parent_of"))
+    const BuildProfile* build = select_build(img);
+    if (!build || build->abi != GameAbi::Win64) {
+        api.log(VISE_LOG_INFO, "vi-emotes-pose: no Win64 build profile for this target image yet; pose hooks disabled");
         return VISE_OK;
-    g.handle_to_entity = reinterpret_cast<HandleToEntityFn*>(g.base + kHandleToEntity.rva);
-    g.ped_skeleton = reinterpret_cast<PedSkeletonFn*>(g.base + kPedSkeleton.rva);
-    g.bone_index = reinterpret_cast<BoneIndexFn*>(g.base + kBoneIndex.rva);
-    g.parent_of = reinterpret_cast<ParentOfFn*>(g.base + kParentOf.rva);
-    if (check_fn(kEntityToHandle, "entity_to_handle")) {
-        g.entity_to_handle = reinterpret_cast<EntityToHandleFn*>(g.base + kEntityToHandle.rva);
-        if (check_fn(kGetClosestPedBody, "get_closest_ped") && check_fn(kQueryPedGrid, "query_ped_grid")) {
-            g.query_ped_grid = reinterpret_cast<QueryPedGridFn*>(g.base + kQueryPedGrid.rva);
+    }
+    g_build = build;
+    if (!check_fn(build->handle_to_entity, "handle_to_entity") || !check_fn(build->ped_skeleton, "ped_skeleton_of") ||
+        !check_fn(build->bone_index, "bone_index") || !check_fn(build->parent_of, "parent_of"))
+        return VISE_OK;
+    g.handle_to_entity = reinterpret_cast<HandleToEntityFn*>(g.base + build->handle_to_entity.rva);
+    g.ped_skeleton = reinterpret_cast<PedSkeletonFn*>(g.base + build->ped_skeleton.rva);
+    g.bone_index = reinterpret_cast<BoneIndexFn*>(g.base + build->bone_index.rva);
+    g.parent_of = reinterpret_cast<ParentOfFn*>(g.base + build->parent_of.rva);
+    if (check_fn(build->entity_to_handle, "entity_to_handle")) {
+        g.entity_to_handle = reinterpret_cast<EntityToHandleFn*>(g.base + build->entity_to_handle.rva);
+        if (check_fn(build->get_closest_ped_body, "get_closest_ped") && check_fn(build->query_ped_grid, "query_ped_grid")) {
+            g.query_ped_grid = reinterpret_cast<QueryPedGridFn*>(g.base + build->query_ped_grid.rva);
             g.ped_grid_ready = true;
         }
-        if (check_fn(kGetNearbyPedsBody, "entity_pools")) {
+        if (check_fn(build->get_nearby_peds_body, "entity_pools")) {
             g.ped_pool_ready = true;
         }
     }
-    if (check_fn(kPauseTimerFn, "pause_timer") && check_fn(kPauseUserFn, "pause_user") &&
-        check_fn(kPauseSysFn, "pause_sys")) {
+    if (check_fn(build->pause_timer_fn, "pause_timer") && check_fn(build->pause_user_fn, "pause_user") &&
+        check_fn(build->pause_sys_fn, "pause_sys")) {
         g.pause_flags_ready = true;
     }
-    if (check_fn(kAudioEngineFn, "audio_engine")) {
+    if (check_fn(build->audio_engine_fn, "audio_engine")) {
         g.audio_pause_ready = true;
     }
-    if (check_fn(kShopEntryFn, "shop_entry") && check_fn(kShopExitFn, "shop_exit")) {
+    if (check_fn(build->shop_entry_fn, "shop_entry") && check_fn(build->shop_exit_fn, "shop_exit")) {
         g.shop_hash_ready = true;
     }
-    if (check_fn(kUiStateFn, "ui_state")) {
+    if (check_fn(build->ui_state_fn, "ui_state")) {
         g.ui_state_ready = true;
     }
 
@@ -6052,7 +6126,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     load_arm_config();
     const bool audio_ok = g_music.available();
 
-    const auto st = api.register_hook(kEvalPoseRva, &on_eval_pose, &g.original, &g.hook, kEvalPoseStart);
+    const auto st = api.register_hook(build->eval_pose.rva, &on_eval_pose, &g.original, &g.hook, build->eval_pose.start);
     if (st != VISE_OK) {
         plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the pose pass (status %d)", static_cast<int>(st));
         return VISE_OK;
@@ -6061,18 +6135,18 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     bool cloth_ok = false;
     bool expr_ok = false;
     bool shop_ok = false;
-    if (api.register_hook(kShopToggleRva, &on_shop_menu_toggled, &g.shop_toggle_original, &g.shop_toggle_hook, kShopToggleStart) == VISE_OK)
+    if (api.register_hook(build->shop_toggle.rva, &on_shop_menu_toggled, &g.shop_toggle_original, &g.shop_toggle_hook, build->shop_toggle.start) == VISE_OK)
         shop_ok = true;
-    if (check_fn(kEnqueuePose, "enqueue_pose")) {
-        const auto fst = api.register_hook(kFastPoseJobRva, &on_fast_pose_job, &g.fast_pose_original, &g.fast_pose_hook, kFastPoseJobStart);
+    if (check_fn(build->enqueue_pose, "enqueue_pose")) {
+        const auto fst = api.register_hook(build->fast_pose_job.rva, &on_fast_pose_job, &g.fast_pose_original, &g.fast_pose_hook, build->fast_pose_job.start);
         fast_ok = (fst == VISE_OK);
         if (!fast_ok)
             plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the fast pose pass (status %d)", static_cast<int>(fst));
-        const auto cst = api.register_hook(kClothJobRva, &on_cloth_job, &g.cloth_original, &g.cloth_hook, kClothJobStart);
+        const auto cst = api.register_hook(build->cloth_job.rva, &on_cloth_job, &g.cloth_original, &g.cloth_hook, build->cloth_job.start);
         cloth_ok = (cst == VISE_OK);
         if (!cloth_ok)
             plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the cloth pass (status %d)", static_cast<int>(cst));
-        const auto est = api.register_hook(kExprJobRva, &on_expr_job, &g.expr_original, &g.expr_hook, kExprJobStart);
+        const auto est = api.register_hook(build->expr_job.rva, &on_expr_job, &g.expr_original, &g.expr_hook, build->expr_job.start);
         expr_ok = (est == VISE_OK);
         if (!expr_ok)
             plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the expressions pass (status %d)", static_cast<int>(est));
